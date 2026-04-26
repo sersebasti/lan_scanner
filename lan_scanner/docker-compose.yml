@@ -1,0 +1,35 @@
+version: "3.9"
+
+services:
+
+  lan_scanner_flask:
+    build: .
+    container_name: lan_scanner_flask_container
+
+    pid: "host"                #  Il container condivide il namespace dei processi (PID) con l’host. Questo permette al container di vedere e interagire con i processi dell’host, cosa che normalmente non è possibile.
+    user: "0:0"                #  Esegue il container come utente root (UID 0, GID 0). È necessario per alcune operazioni privilegiate.
+    cap_add:
+      - SYS_ADMIN              # Concede al container capacità amministrative, necessarie per operazioni come il montaggio di filesystem o la gestione dei processi.
+      - SYS_PTRACE             # Concede al container la capacità di tracciare altri processi, utile per il debug o per strumenti che necessitano di monitorare i processi dell’host.
+    security_opt:
+      - seccomp:unconfined     # Disabilita il profilo di sicurezza seccomp, permettendo al container di eseguire qualsiasi chiamata di sistema. Questo è necessario per operazioni che richiedono privilegi elevati, ma riduce la sicurezza del container.
+      - apparmor:unconfined    # Disabilita il profilo di sicurezza AppArmor, permettendo al container di eseguire qualsiasi operazione. Anche questo riduce la sicurezza del container, ma è necessario per alcune operazioni privilegiate.
+
+    # usa nsenter dal container (installato via util-linux) oppure monta quello dell’host
+    # per usare quello installato dell’host mappare il volume com sotto 
+    # volumes:
+    #   - /usr/bin/nsenter:/usr/bin/nsenter:ro
+    volumes:
+      - ./src/data:/src/data
+    ports:
+      - "5001:5000"
+    networks:
+      - gestione_impianto_network
+    extra_hosts:
+      - host.docker.internal:host-gateway # Permette al container di risolvere "host.docker.internal" come l’indirizzo IP dell’host, facilitando la comunicazione tra il container e l’host.
+    restart: always
+    command: ./start.sh
+
+networks:
+  gestione_impianto_network:
+    driver: bridge
