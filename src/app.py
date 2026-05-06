@@ -154,6 +154,17 @@ def update_lan_status():
                     enriched = enrich_with_db(detected)
                     details.append(enriched)
 
+                # Dopo la scansione, controlla anche i dispositivi registrati
+                check_result = check_registered_devices_on_lan()
+
+                print(
+                    f"[LAN CHECK] ok={check_result.get('ok')} "
+                    f"registered={check_result.get('registered_count')} "
+                    f"found={check_result.get('found_registered_count')} "
+                    f"missing={check_result.get('missing_count')}",
+                    flush=True
+                )
+
             lan_details = details
 
         except Exception as e:

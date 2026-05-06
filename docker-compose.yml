@@ -23,6 +23,8 @@ services:
       - ./src/data:/src/data
     ports:
       - "5001:5000"
+    environment: 
+      SCAN_INTERVAL_SECONDS: "30"
     networks:
       - gestione_impianto_network
     extra_hosts:
