@@ -2,6 +2,7 @@ import os
 import threading
 import time
 import requests
+from urllib.parse import urlencode
 
 from flask import Flask, jsonify, request
 from models import db, Device
@@ -72,22 +73,27 @@ def detect_device(ip):
       }
     """
 
-    # 1 - ESP32
-    esp_status = get_json(ip, "/status")
+    status = get_json(ip, "/status")
 
-    if isinstance(esp_status, dict) and (
-        esp_status.get("name") == "esp32" or "mac_sta" in esp_status
+    if isinstance(status, dict) and (
+        status.get("name") == "esp32" or "mac_sta" in status
     ):
         return {
             "ip": ip,
             "detected_type": "esp32",
-            "macaddress": normalize_mac(esp_status.get("mac_sta")),
-            "name": esp_status.get("name"),
-            "ssid": esp_status.get("ssid"),
-            "rssi": esp_status.get("rssi"),
-            "uptime_s": esp_status.get("uptime_s"),
-            "version": esp_status.get("version"),
-            "heap_free": esp_status.get("heap_free"),
+            "macaddress": normalize_mac(status.get("mac_sta")),
+            "name": status.get("name"),
+            "source": "/status",
+        }
+
+    if isinstance(status, dict) and (
+        "mac" in status or "emeters" in status or "relays" in status
+    ):
+        return {
+            "ip": ip,
+            "detected_type": "shelly",
+            "macaddress": normalize_mac(status.get("mac")),
+            "name": status.get("type") or "Shelly",
             "source": "/status",
         }
 
@@ -102,11 +108,6 @@ def detect_device(ip):
             "detected_type": "shelly",
             "macaddress": normalize_mac(shelly_info.get("mac")),
             "name": shelly_info.get("type"),
-            "version": shelly_info.get("fw"),
-            "auth": shelly_info.get("auth"),
-            "num_outputs": shelly_info.get("num_outputs"),
-            "num_meters": shelly_info.get("num_meters"),
-            "num_emeters": shelly_info.get("num_emeters"),
             "source": "/shelly",
         }
 
@@ -116,6 +117,31 @@ def detect_device(ip):
         "macaddress": None,
         "source": None,
     }
+
+
+def resolve_device_ip(device):
+    """
+    Prova a risolvere l'IP corrente del dispositivo:
+    1) last_ip salvato nel DB
+    2) fallback con sweep LAN e match MAC
+    """
+    normalized_mac = normalize_mac(device.macaddress)
+
+    if device.last_ip:
+        detected = detect_device(device.last_ip)
+        if normalize_mac(detected.get("macaddress")) == normalized_mac:
+            return device.last_ip
+
+    for ip in sweep_lan():
+        detected = detect_device(ip)
+        if normalize_mac(detected.get("macaddress")) == normalized_mac:
+            now = datetime.now().isoformat(timespec="seconds")
+            device.last_ip = ip
+            device.last_ip_seen_at = now
+            db.session.commit()
+            return ip
+
+    return None
 
 
 def enrich_with_db(device_info):
@@ -343,6 +369,7 @@ def index():
             "/lan_details",
             "/lan_check",
             "/devices",
+            "/<id_dispositivo>/<tipo_chiamata>?endpoint=<endpoint_device>",
         ],
     })
 
@@ -369,6 +396,77 @@ def lan_check():
             "ok": False,
             "error": str(e),
         }), 500
+
+
+@app.route("/<int:device_id>/<string:call_type>", defaults={"channel_id": None})
+@app.route("/<int:device_id>/<string:call_type>/channel/<int:channel_id>")
+def call_device_endpoint(device_id, call_type, channel_id):
+    device = Device.query.get(device_id)
+
+    if not device:
+        return jsonify({
+            "ok": False,
+            "error": "dispositivo non trovato",
+            "device_id": device_id,
+        }), 404
+
+    ip = resolve_device_ip(device)
+
+    if not ip:
+        return jsonify({
+            "ok": False,
+            "error": "impossibile risolvere IP del dispositivo",
+            "device_id": device_id,
+            "macaddress": device.macaddress,
+        }), 404
+
+    endpoint_name = request.args.get("endpoint")
+
+    if not endpoint_name:
+        return jsonify({
+            "ok": False,
+            "error": "parametro endpoint mancante",
+            "example": f"/{device_id}/{call_type}?endpoint=status",
+        }), 400
+
+    # Backward compatibility alias
+    if endpoint_name == "power_sensors":
+        endpoint_name = "power_sensor"
+
+    pass_through_params = []
+    for key in request.args:
+        if key == "endpoint":
+            continue
+
+        values = request.args.getlist(key)
+        for value in values:
+            pass_through_params.append((key, value))
+
+    remote_endpoint = endpoint_name.lstrip("/")
+    if pass_through_params:
+        remote_endpoint = f"{remote_endpoint}?{urlencode(pass_through_params, doseq=True)}"
+
+    payload = get_json(ip, remote_endpoint)
+
+    if payload is None:
+        return jsonify({
+            "ok": False,
+            "error": "nessuna risposta JSON valida dal dispositivo",
+            "device_id": device_id,
+            "ip": ip,
+            "endpoint": endpoint_name,
+        }), 502
+
+    return jsonify({
+        "ok": True,
+        "device_id": device_id,
+        "device_type": device.device_type,
+        "macaddress": device.macaddress,
+        "ip": ip,
+        "call_type": call_type,
+        "endpoint": endpoint_name,
+        "response": payload,
+    })
 
 
 @app.route("/devices")

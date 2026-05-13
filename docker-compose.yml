@@ -3,7 +3,9 @@ version: "3.9"
 services:
 
   lan_scanner_flask:
-    build: .
+    build:
+      context: .
+      dockerfile: dockerfile
     container_name: lan_scanner_flask_container
 
     pid: "host"                #  Il container condivide il namespace dei processi (PID) con l’host. Questo permette al container di vedere e interagire con i processi dell’host, cosa che normalmente non è possibile.
