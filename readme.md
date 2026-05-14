@@ -194,3 +194,62 @@ docker compose exec lan_scanner bash
 - ESP32 viene riconosciuto se risponde a `http://IP/stats`.
 - Shelly viene riconosciuto se risponde a `http://IP/status`.
 - Il MAC address è la chiave usata per associare il dispositivo al database.
+
+
+
+Endpoint proxy dispositivi
+
+Il servizio espone un endpoint proxy per richiamare automaticamente gli endpoint HTTP dei dispositivi ESP32/Shelly registrati nel database.
+
+Formato:
+
+http://localhost:5001/<device_id>/<call_type>?endpoint=<endpoint_device>
+
+Esempio funzionante:
+
+http://localhost:5001/1/measurment?endpoint=status
+
+Questa chiamata:
+
+cerca il dispositivo con ID 1
+risolve automaticamente il suo IP corrente tramite MAC address
+richiama sul dispositivo remoto:
+http://DEVICE_IP/status
+restituisce la risposta JSON incapsulata nel server LAN scanner
+
+Esempio risposta:
+
+{
+  "ok": true,
+  "device_id": 1,
+  "device_type": "esp32",
+  "macaddress": "80:f3:da:63:60:c4",
+  "ip": "192.168.1.9",
+  "call_type": "measurment",
+  "endpoint": "status",
+  "response": {
+    "name": "esp32",
+    "mac_sta": "80:f3:da:63:60:c4"
+  }
+}
+Parametri pass-through
+
+Tutti i parametri aggiuntivi vengono inoltrati automaticamente al dispositivo remoto.
+
+Esempio:
+
+http://localhost:5001/1/measurment?endpoint=power&n=1600&sr=4000
+
+diventa:
+
+http://DEVICE_IP/power?n=1600&sr=4000
+Endpoint tipici ESP32
+endpoint=status
+endpoint=power
+endpoint=volts
+endpoint=amps
+endpoint=measurement
+endpoint=adc/scope_counts
+Endpoint tipici Shelly
+endpoint=status
+endpoint=shelly
