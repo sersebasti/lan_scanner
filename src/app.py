@@ -398,12 +398,22 @@ def lan_check():
         }), 500
 
 
-@app.route("/<int:device_id>/<string:call_type>", defaults={"channel_id": None})
-@app.route("/<int:device_id>/<string:call_type>/channel/<int:channel_id>")
+@app.route(
+    "/<int:device_id>/<string:call_type>",
+    methods=["GET", "POST"],
+    defaults={"channel_id": None},
+)
+
+@app.route(
+    "/<int:device_id>/<string:call_type>/channel/<int:channel_id>",
+    methods=["GET", "POST"],
+)
 def call_device_endpoint(device_id, call_type, channel_id):
+
     device = Device.query.get(device_id)
 
     if not device:
+
         return jsonify({
             "ok": False,
             "error": "dispositivo non trovato",
@@ -413,6 +423,7 @@ def call_device_endpoint(device_id, call_type, channel_id):
     ip = resolve_device_ip(device)
 
     if not ip:
+
         return jsonify({
             "ok": False,
             "error": "impossibile risolvere IP del dispositivo",
@@ -423,50 +434,142 @@ def call_device_endpoint(device_id, call_type, channel_id):
     endpoint_name = request.args.get("endpoint")
 
     if not endpoint_name:
+
         return jsonify({
             "ok": False,
             "error": "parametro endpoint mancante",
             "example": f"/{device_id}/{call_type}?endpoint=status",
         }), 400
 
-    # Backward compatibility alias
+    ####################################################################
+    # BACKWARD COMPATIBILITY
+    ####################################################################
+
     if endpoint_name == "power_sensors":
         endpoint_name = "power_sensor"
 
+    ####################################################################
+    # BUILD REMOTE ENDPOINT
+    ####################################################################
+
     pass_through_params = []
+
     for key in request.args:
+
         if key == "endpoint":
             continue
 
         values = request.args.getlist(key)
+
         for value in values:
-            pass_through_params.append((key, value))
+
+            pass_through_params.append(
+                (key, value)
+            )
 
     remote_endpoint = endpoint_name.lstrip("/")
+
     if pass_through_params:
-        remote_endpoint = f"{remote_endpoint}?{urlencode(pass_through_params, doseq=True)}"
 
-    payload = get_json(ip, remote_endpoint)
+        remote_endpoint = (
+            f"{remote_endpoint}?"
+            f"{urlencode(pass_through_params, doseq=True)}"
+        )
 
-    if payload is None:
+    ####################################################################
+    # REMOTE URL
+    ####################################################################
+
+    url = f"http://{ip}/{remote_endpoint}"
+
+    ####################################################################
+    # HTTP REQUEST
+    ####################################################################
+
+    try:
+
+        if request.method == "POST":
+
+            forward_payload = (
+                request.get_json(silent=True)
+                or {}
+            )
+
+            r = requests.post(
+                url,
+                json=forward_payload,
+                timeout=20,
+            )
+
+        else:
+
+            r = requests.get(
+                url,
+                timeout=20,
+            )
+
+        ################################################################
+        # HTTP STATUS
+        ################################################################
+
+        if r.status_code != 200:
+
+            return jsonify({
+                "ok": False,
+                "error": "device returned error",
+                "status_code": r.status_code,
+                "device_id": device_id,
+                "ip": ip,
+                "endpoint": endpoint_name,
+                "url": url,
+            }), 502
+
+        ################################################################
+        # JSON RESPONSE
+        ################################################################
+
+        try:
+
+            payload = r.json()
+
+        except Exception:
+
+            payload = {
+                "raw_text": r.text
+            }
+
+        ################################################################
+        # RESPONSE
+        ################################################################
+
+        return jsonify({
+            "ok": True,
+            "device_id": device_id,
+            "device_type": device.device_type,
+            "macaddress": device.macaddress,
+            "ip": ip,
+            "call_type": call_type,
+            "endpoint": endpoint_name,
+            "url": url,
+            "http_method": request.method,
+            "forward_payload": (
+                request.get_json(silent=True)
+                if request.method == "POST"
+                else None
+            ),
+            "response": payload,
+        })
+
+    except Exception as e:
+
         return jsonify({
             "ok": False,
-            "error": "nessuna risposta JSON valida dal dispositivo",
+            "error": str(e),
             "device_id": device_id,
             "ip": ip,
             "endpoint": endpoint_name,
+            "url": url,
         }), 502
-
-    return jsonify({
-        "ok": True,
-        "device_id": device_id,
-        "device_type": device.device_type,
-        "macaddress": device.macaddress,
-        "ip": ip,
-        "call_type": call_type,
-        "endpoint": endpoint_name,
-        "response": payload,
-    })
 
 
 @app.route("/devices")
