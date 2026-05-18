@@ -5,6 +5,7 @@ import requests
 from urllib.parse import urlencode
 
 from flask import Flask, jsonify, request
+from flask_cors import CORS
 from models import db, Device
 from scanner import sweep_lan
 from datetime import datetime
@@ -19,6 +20,9 @@ os.makedirs(DB_DIR, exist_ok=True)
 app = Flask(__name__)
 app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{DB_PATH}"
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+
+CORS(app)
+
 
 db.init_app(app)
 
@@ -39,16 +43,41 @@ def normalize_mac(mac):
 
 
 def get_json(ip, endpoint, timeout=2):
+
     try:
-        url = f"http://{ip}/{endpoint.lstrip('/')}"
-        r = requests.get(url, timeout=timeout)
+
+        #
+        # endpoint custom con porta
+        # esempio:
+        # :5000/api/device-info
+        #
+
+        if endpoint.startswith(":"):
+
+            url = f"http://{ip}{endpoint}"
+
+        else:
+
+            endpoint = endpoint.lstrip("/")
+
+            url = f"http://{ip}/{endpoint}"
+
+        print("GET_JSON URL =", url)
+
+        r = requests.get(
+            url,
+            timeout=timeout,
+        )
 
         if r.status_code != 200:
             return None
 
         return r.json()
 
-    except Exception:
+    except Exception as e:
+
+        print("GET_JSON ERROR =", e)
+
         return None
 
 
@@ -58,65 +87,179 @@ def detect_device(ip):
 
     - ESP32:
       endpoint: /status
-      esempio:
-      {
-        "name": "esp32",
-        "mac_sta": "80:f3:da:63:60:c4"
-      }
 
     - Shelly:
       endpoint: /shelly
-      esempio:
-      {
-        "type": "SHEM-3",
-        "mac": "EC64C9C6BB08"
-      }
+
+    - Esprimo Backend Host:
+      endpoint: :5000/api/device-info
     """
 
-    status = get_json(ip, "/status")
+    # ==========================================================
+    # 1 - ESP32 / Shelly via /status
+    # ==========================================================
+
+    status = get_json(
+        ip,
+        "/status"
+    )
+
+    # ----------------------------------------------------------
+    # ESP32
+    # ----------------------------------------------------------
 
     if isinstance(status, dict) and (
-        status.get("name") == "esp32" or "mac_sta" in status
+        status.get("name") == "esp32"
+        or "mac_sta" in status
     ):
+
         return {
+
             "ip": ip,
+
             "detected_type": "esp32",
-            "macaddress": normalize_mac(status.get("mac_sta")),
-            "name": status.get("name"),
-            "source": "/status",
+
+            "macaddress":
+                normalize_mac(
+                    status.get("mac_sta")
+                ),
+
+            "name":
+                status.get("name"),
+
+            "source":
+                "/status",
         }
+
+    # ----------------------------------------------------------
+    # Shelly via /status
+    # ----------------------------------------------------------
 
     if isinstance(status, dict) and (
-        "mac" in status or "emeters" in status or "relays" in status
+        "mac" in status
+        or "emeters" in status
+        or "relays" in status
     ):
+
         return {
+
             "ip": ip,
+
             "detected_type": "shelly",
-            "macaddress": normalize_mac(status.get("mac")),
-            "name": status.get("type") or "Shelly",
-            "source": "/status",
+
+            "macaddress":
+                normalize_mac(
+                    status.get("mac")
+                ),
+
+            "name":
+                status.get("type")
+                or "Shelly",
+
+            "source":
+                "/status",
         }
 
-    # 2 - Shelly
-    shelly_info = get_json(ip, "/shelly")
+    # ==========================================================
+    # 2 - Shelly via /shelly
+    # ==========================================================
+
+    shelly_info = get_json(
+        ip,
+        "/shelly"
+    )
 
     if isinstance(shelly_info, dict) and (
-        "mac" in shelly_info or str(shelly_info.get("type", "")).startswith("SHE")
+
+        "mac" in shelly_info
+
+        or str(
+            shelly_info.get(
+                "type",
+                ""
+            )
+        ).startswith("SHE")
+
     ):
+
         return {
+
             "ip": ip,
+
             "detected_type": "shelly",
-            "macaddress": normalize_mac(shelly_info.get("mac")),
-            "name": shelly_info.get("type"),
-            "source": "/shelly",
+
+            "macaddress":
+                normalize_mac(
+                    shelly_info.get("mac")
+                ),
+
+            "name":
+                shelly_info.get("type"),
+
+            "source":
+                "/shelly",
         }
 
+    # ==========================================================
+    # 3 - ESPRIMO BACKEND HOST
+    # ==========================================================
+
+    backend_info = get_json(
+        ip,
+        ":5000/api/device-info"
+    )
+
+    if isinstance(backend_info, dict) and (
+
+        backend_info.get("device_type")
+        == "backend_host"
+
+    ):
+
+        return {
+
+            "ip": ip,
+
+            "detected_type":
+                "backend_host",
+
+            "macaddress":
+                normalize_mac(
+                    backend_info.get(
+                        "macaddress"
+                    )
+                ),
+
+            "name":
+                backend_info.get(
+                    "hostname"
+                ),
+
+            "source":
+                ":5000/api/device-info",
+        }
+
+    # ==========================================================
+    # UNKNOWN
+    # ==========================================================
+
     return {
+
         "ip": ip,
-        "detected_type": "unknown",
-        "macaddress": None,
-        "source": None,
+
+        "detected_type":
+            "unknown",
+
+        "macaddress":
+            None,
+
+        "source":
+            None,
     }
+
+
+
+
 
 
 def resolve_device_ip(device):
@@ -400,15 +543,29 @@ def lan_check():
 
 @app.route(
     "/<int:device_id>/<string:call_type>",
-    methods=["GET", "POST"],
+    methods=["GET", "POST", "OPTIONS"],
     defaults={"channel_id": None},
 )
 
 @app.route(
     "/<int:device_id>/<string:call_type>/channel/<int:channel_id>",
-    methods=["GET", "POST"],
+    methods=["GET", "POST", "OPTIONS"],
 )
 def call_device_endpoint(device_id, call_type, channel_id):
+
+    ####################################################################
+    # CORS PREFLIGHT
+    ####################################################################
+
+    if request.method == "OPTIONS":
+
+        return jsonify({
+            "ok": True
+        }), 200
+
+    ####################################################################
+    # DEVICE
+    ####################################################################
 
     device = Device.query.get(device_id)
 
@@ -419,6 +576,10 @@ def call_device_endpoint(device_id, call_type, channel_id):
             "error": "dispositivo non trovato",
             "device_id": device_id,
         }), 404
+
+    ####################################################################
+    # RESOLVE DEVICE IP
+    ####################################################################
 
     ip = resolve_device_ip(device)
 
@@ -431,6 +592,10 @@ def call_device_endpoint(device_id, call_type, channel_id):
             "macaddress": device.macaddress,
         }), 404
 
+    ####################################################################
+    # ENDPOINT
+    ####################################################################
+
     endpoint_name = request.args.get("endpoint")
 
     if not endpoint_name:
@@ -438,7 +603,8 @@ def call_device_endpoint(device_id, call_type, channel_id):
         return jsonify({
             "ok": False,
             "error": "parametro endpoint mancante",
-            "example": f"/{device_id}/{call_type}?endpoint=status",
+            "example":
+                f"/{device_id}/{call_type}?endpoint=status",
         }), 400
 
     ####################################################################
@@ -446,6 +612,7 @@ def call_device_endpoint(device_id, call_type, channel_id):
     ####################################################################
 
     if endpoint_name == "power_sensors":
+
         endpoint_name = "power_sensor"
 
     ####################################################################
@@ -467,12 +634,33 @@ def call_device_endpoint(device_id, call_type, channel_id):
                 (key, value)
             )
 
-    remote_endpoint = endpoint_name.lstrip("/")
+    ####################################################################
+    # SUPPORTO PORTA CUSTOM
+    ####################################################################
+
+    if endpoint_name.startswith(":"):
+
+        remote_endpoint = endpoint_name
+
+    else:
+
+        remote_endpoint = endpoint_name.lstrip("/")
+
+    ####################################################################
+    # QUERYSTRING
+    ####################################################################
 
     if pass_through_params:
 
+        separator = (
+            "&"
+            if "?" in remote_endpoint
+            else "?"
+        )
+
         remote_endpoint = (
-            f"{remote_endpoint}?"
+            f"{remote_endpoint}"
+            f"{separator}"
             f"{urlencode(pass_through_params, doseq=True)}"
         )
 
@@ -480,7 +668,29 @@ def call_device_endpoint(device_id, call_type, channel_id):
     # REMOTE URL
     ####################################################################
 
-    url = f"http://{ip}/{remote_endpoint}"
+    #
+    # BACKEND HOST SPECIAL CASE
+    #
+
+    if (
+        device.device_type == "backend_host"
+        and endpoint_name == "host_info"
+    ):
+
+        url = (
+            "http://host.docker.internal:5000"
+            "/api/device-info"
+        )
+
+    else:
+
+        if remote_endpoint.startswith(":"):
+
+            url = f"http://{ip}{remote_endpoint}"
+
+        else:
+
+            url = f"http://{ip}/{remote_endpoint}"
 
     ####################################################################
     # HTTP REQUEST
@@ -521,6 +731,7 @@ def call_device_endpoint(device_id, call_type, channel_id):
                 "device_id": device_id,
                 "ip": ip,
                 "endpoint": endpoint_name,
+                "remote_endpoint": remote_endpoint,
                 "url": url,
             }), 502
 
@@ -550,6 +761,7 @@ def call_device_endpoint(device_id, call_type, channel_id):
             "ip": ip,
             "call_type": call_type,
             "endpoint": endpoint_name,
+            "remote_endpoint": remote_endpoint,
             "url": url,
             "http_method": request.method,
             "forward_payload": (
@@ -568,6 +780,7 @@ def call_device_endpoint(device_id, call_type, channel_id):
             "device_id": device_id,
             "ip": ip,
             "endpoint": endpoint_name,
+            "remote_endpoint": remote_endpoint,
             "url": url,
         }), 502
 
