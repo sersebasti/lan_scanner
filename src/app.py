@@ -304,6 +304,7 @@ def index():
         "endpoints": [
             "/lan_status",
             "/lan_details",
+            "/host_status",
             "/devices",
         ],
     })
@@ -312,6 +313,28 @@ def index():
 @app.route("/lan_status")
 def get_lan_status():
     return jsonify(lan_status)
+
+
+@app.route("/host_status")
+def get_host_status():
+    status = HostNetworkStatus.query.filter_by(id=1).first()
+
+    if not status:
+        return jsonify({
+            "ok": False,
+            "error": "host status not available",
+        }), 404
+
+    return jsonify({
+        "ok": True,
+        "hostname": status.hostname,
+        "target_ip": status.target_ip,
+        "interface": status.interface,
+        "macaddress": status.macaddress,
+        "ipaddress": status.ipaddress,
+        "active": bool(status.active),
+        "checked_at": status.checked_at,
+    })
 
 
 @app.route("/lan_details")
