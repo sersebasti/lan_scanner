@@ -1,17 +1,24 @@
 import os
+import platform
+import socket
+import struct
+import fcntl
 import threading
 import time
 import requests
 
 from flask import Flask, jsonify, request
-from models import db, Device
-from scanner import sweep_lan
+from sqlalchemy import inspect, text
+from models import db, Device, HostNetworkStatus
+from scanner import resolve_mdns_hostname
 from datetime import datetime
 
 
 DB_DIR = "/src/data"
 DB_PATH = "/src/data/lan_scanner.db"
 SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "60"))
+PORT = int(os.getenv("PORT", "5000"))
+HOST_NETWORK_TARGET = os.getenv("HOST_NETWORK_TARGET", "192.168.1.1")
 
 os.makedirs(DB_DIR, exist_ok=True)
 
@@ -25,6 +32,19 @@ lan_status = []
 lan_details = []
 
 
+def migrate_database():
+    inspector = inspect(db.engine)
+
+    if "device" not in inspector.get_table_names():
+        return
+
+    column_names = {column["name"] for column in inspector.get_columns("device")}
+
+    if "mdns_hostname" not in column_names:
+        db.session.execute(text("ALTER TABLE device ADD COLUMN mdns_hostname VARCHAR(255)"))
+        db.session.commit()
+
+
 def normalize_mac(mac):
     if not mac:
         return None
@@ -35,6 +55,57 @@ def normalize_mac(mac):
         mac = ":".join(mac[i:i + 2] for i in range(0, 12, 2))
 
     return mac
+
+
+def get_interface_details(ipaddress):
+    for _, interface in socket.if_nameindex():
+        try:
+            encoded_interface = struct.pack("256s", interface.encode()[:15])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                interface_ip = socket.inet_ntoa(
+                    fcntl.ioctl(sock.fileno(), 0x8915, encoded_interface)[20:24]
+                )
+                if interface_ip != ipaddress:
+                    continue
+
+                mac = fcntl.ioctl(sock.fileno(), 0x8927, encoded_interface)[18:24]
+                return interface, ":".join(f"{byte:02x}" for byte in mac)
+        except OSError:
+            continue
+
+    return None, None
+
+
+def update_host_network_status():
+    status = HostNetworkStatus.query.get(1)
+    now = datetime.now().isoformat(timespec="seconds")
+
+    if not status:
+        status = HostNetworkStatus(id=1, hostname=platform.node(), target_ip=HOST_NETWORK_TARGET,
+                                   checked_at=now)
+        db.session.add(status)
+
+    status.hostname = platform.node()
+    status.target_ip = HOST_NETWORK_TARGET
+    status.checked_at = now
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((HOST_NETWORK_TARGET, 80))
+            ipaddress = sock.getsockname()[0]
+
+        interface, macaddress = get_interface_details(ipaddress)
+        status.ipaddress = ipaddress
+        status.interface = interface
+        status.macaddress = macaddress
+        status.active = bool(interface and macaddress)
+    except OSError:
+        status.ipaddress = None
+        status.interface = None
+        status.macaddress = None
+        status.active = False
+
+    db.session.commit()
 
 
 def get_json(ip, endpoint, timeout=2):
@@ -138,188 +209,91 @@ def enrich_with_db(device_info):
     return device_info
 
 
+def resolve_registered_devices_mdns():
+    """Resolve and verify only the mDNS hostnames stored in the device table."""
+    devices = Device.query.order_by(Device.macaddress.asc()).all()
+    checked_devices = []
+
+    for device in devices:
+        expected_mac = normalize_mac(device.macaddress)
+        hostname = device.mdns_hostname
+        item = {
+            "id": device.id,
+            "macaddress": expected_mac,
+            "device_type": device.device_type,
+            "description": device.description,
+            "mdns_hostname": hostname,
+            "last_ip": device.last_ip,
+            "last_ip_seen_at": device.last_ip_seen_at,
+            "check_mode": "mdns_hostname",
+            "online": False,
+        }
+
+        if not hostname:
+            item["error"] = "mdns_hostname mancante"
+            checked_devices.append(item)
+            continue
+
+        ip = resolve_mdns_hostname(hostname)
+        if not ip:
+            item["error"] = "hostname mDNS non risolto"
+            checked_devices.append(item)
+            continue
+
+        detected = detect_device(ip)
+        detected_mac = normalize_mac(detected.get("macaddress"))
+        item.update({
+            "ip": ip,
+            "detected_type": detected.get("detected_type"),
+            "detected_macaddress": detected_mac,
+            "source": detected.get("source"),
+        })
+
+        if detected_mac != expected_mac:
+            item["error"] = "MAC rilevato non corrispondente"
+            checked_devices.append(item)
+            continue
+
+        now = datetime.now().isoformat(timespec="seconds")
+        device.last_ip = ip
+        device.last_ip_seen_at = now
+        item["last_ip"] = ip
+        item["last_ip_seen_at"] = now
+        item["online"] = True
+        checked_devices.append(item)
+
+    db.session.commit()
+    found_devices = [device for device in checked_devices if device["online"]]
+    missing_devices = [device for device in checked_devices if not device["online"]]
+
+    return {
+        "ok": not missing_devices,
+        "registered_count": len(checked_devices),
+        "found_registered_count": len(found_devices),
+        "missing_count": len(missing_devices),
+        "online_ip_count": len(found_devices),
+        "checked_ip_count": len(checked_devices),
+        "check_strategy": "mdns_hostname",
+        "found_registered_devices": found_devices,
+        "missing_devices": missing_devices,
+        "detected_devices": checked_devices,
+    }
+
+
 def update_lan_status():
     global lan_status, lan_details
 
     while True:
         try:
-            ips = sweep_lan()
-            lan_status = ips
-
-            details = []
-
             with app.app_context():
-                for ip in ips:
-                    detected = detect_device(ip)
-                    enriched = enrich_with_db(detected)
-                    details.append(enriched)
-
-            lan_details = details
-
-        except Exception as e:
-            print("Errore update_lan_status:", e, flush=True)
+                update_host_network_status()
+                result = resolve_registered_devices_mdns()
+                lan_details = result["detected_devices"]
+                lan_status = [device["ip"] for device in lan_details if device["online"]]
+        except Exception as error:
+            print("Errore update_lan_status:", error, flush=True)
 
         time.sleep(SCAN_INTERVAL_SECONDS)
-
-
-def check_registered_devices_on_lan():
-    """
-    Controlla se tutti i dispositivi registrati nella tabella device
-    sono presenti nella LAN.
-
-    Strategia:
-    1. Prima prova veloce sugli ultimi IP noti: last_ip
-    2. Se trova tutti i dispositivi, non fa sweep_lan()
-    3. Se manca qualcosa, fa scansione completa LAN
-    4. Quando trova un dispositivo, aggiorna:
-       - last_ip
-       - last_ip_seen_at
-    """
-
-    registered_devices = Device.query.order_by(Device.macaddress.asc()).all()
-
-    registered = []
-    registered_by_mac = {}
-
-    for d in registered_devices:
-        mac = normalize_mac(d.macaddress)
-
-        item = {
-            "id": d.id,
-            "macaddress": mac,
-            "device_type": d.device_type,
-            "description": d.description,
-            "last_ip": d.last_ip,
-            "last_ip_seen_at": d.last_ip_seen_at,
-        }
-
-        registered.append(item)
-
-        if mac:
-            registered_by_mac[mac] = item
-
-    pending_macs = set(registered_by_mac.keys())
-
-    detected_devices = []
-    found_registered = []
-
-    def mark_found(ip, detected, matched_device, check_mode):
-        mac = normalize_mac(detected.get("macaddress"))
-        now = datetime.now().isoformat(timespec="seconds")
-
-        db_device = Device.query.filter_by(macaddress=mac).first()
-
-        if db_device:
-            db_device.last_ip = ip
-            db_device.last_ip_seen_at = now
-            db.session.commit()
-
-            matched_device["last_ip"] = ip
-            matched_device["last_ip_seen_at"] = now
-
-        found_registered.append({
-            "ip": ip,
-            "macaddress": mac,
-            "detected_type": detected.get("detected_type"),
-            "configured_type": matched_device.get("device_type"),
-            "description": matched_device.get("description"),
-            "last_ip": matched_device.get("last_ip"),
-            "last_ip_seen_at": matched_device.get("last_ip_seen_at"),
-            "source": detected.get("source"),
-            "check_mode": check_mode,
-        })
-
-    # 1 - Prova veloce sugli ultimi IP noti
-    all_have_last_ip = all(d.get("last_ip") for d in registered)
-
-    if registered and all_have_last_ip:
-        checked_last_ips = set()
-
-        for d in registered:
-            ip = d.get("last_ip")
-
-            if not ip or ip in checked_last_ips:
-                continue
-
-            checked_last_ips.add(ip)
-
-            detected = detect_device(ip)
-            mac = normalize_mac(detected.get("macaddress"))
-
-            matched_device = None
-
-            if mac and mac in pending_macs:
-                matched_device = registered_by_mac[mac]
-                pending_macs.remove(mac)
-                mark_found(ip, detected, matched_device, "last_ip")
-
-            detected_devices.append({
-                "ip": ip,
-                "detected_type": detected.get("detected_type"),
-                "macaddress": mac,
-                "source": detected.get("source"),
-                "registered": matched_device is not None,
-                "device": matched_device,
-                "check_mode": "last_ip",
-            })
-
-            if not pending_macs:
-                missing_devices = []
-
-                return {
-                    "ok": True,
-                    "registered_count": len(registered),
-                    "found_registered_count": len(found_registered),
-                    "missing_count": 0,
-                    "online_ip_count": len(checked_last_ips),
-                    "checked_ip_count": len(detected_devices),
-                    "check_strategy": "last_ip_only",
-                    "found_registered_devices": found_registered,
-                    "missing_devices": missing_devices,
-                    "detected_devices": detected_devices,
-                }
-
-    # 2 - Se la prova veloce non basta, fa scansione completa
-    ips = sweep_lan()
-
-    for ip in ips:
-        if not pending_macs:
-            break
-
-        detected = detect_device(ip)
-        mac = normalize_mac(detected.get("macaddress"))
-
-        matched_device = None
-
-        if mac and mac in pending_macs:
-            matched_device = registered_by_mac[mac]
-            pending_macs.remove(mac)
-            mark_found(ip, detected, matched_device, "sweep_lan")
-
-        detected_devices.append({
-            "ip": ip,
-            "detected_type": detected.get("detected_type"),
-            "macaddress": mac,
-            "source": detected.get("source"),
-            "registered": matched_device is not None,
-            "device": matched_device,
-            "check_mode": "sweep_lan",
-        })
-
-    missing_devices = [registered_by_mac[mac] for mac in pending_macs]
-
-    return {
-        "ok": len(missing_devices) == 0,
-        "registered_count": len(registered),
-        "found_registered_count": len(found_registered),
-        "missing_count": len(missing_devices),
-        "online_ip_count": len(ips),
-        "checked_ip_count": len(detected_devices),
-        "check_strategy": "last_ip_then_sweep_lan",
-        "found_registered_devices": found_registered,
-        "missing_devices": missing_devices,
-        "detected_devices": detected_devices,
-    }
 
 
 @app.route("/")
@@ -330,7 +304,6 @@ def index():
         "endpoints": [
             "/lan_status",
             "/lan_details",
-            "/lan_check",
             "/devices",
         ],
     })
@@ -346,20 +319,6 @@ def get_lan_details():
     return jsonify(lan_details)
 
 
-@app.route("/lan_check")
-def lan_check():
-    try:
-        result = check_registered_devices_on_lan()
-        status_code = 200 if result["ok"] else 404
-        return jsonify(result), status_code
-
-    except Exception as e:
-        return jsonify({
-            "ok": False,
-            "error": str(e),
-        }), 500
-
-
 @app.route("/devices")
 def list_devices():
     devices = Device.query.order_by(Device.macaddress.asc()).all()
@@ -370,6 +329,7 @@ def list_devices():
             "macaddress": d.macaddress,
             "device_type": d.device_type,
             "description": d.description,
+            "mdns_hostname": d.mdns_hostname,
         }
         for d in devices
     ])
@@ -389,6 +349,10 @@ def add_or_update_device():
 
     device_type = data.get("device_type")
     description = data.get("description")
+    mdns_hostname = data.get("mdns_hostname")
+
+    if mdns_hostname:
+        mdns_hostname = str(mdns_hostname).strip().rstrip(".")
 
     device = Device.query.filter_by(macaddress=mac).first()
 
@@ -398,6 +362,7 @@ def add_or_update_device():
 
     device.device_type = device_type
     device.description = description
+    device.mdns_hostname = mdns_hostname
 
     db.session.commit()
 
@@ -407,6 +372,7 @@ def add_or_update_device():
             "macaddress": device.macaddress,
             "device_type": device.device_type,
             "description": device.description,
+            "mdns_hostname": device.mdns_hostname,
         },
     })
 
@@ -454,6 +420,7 @@ def delete_device_by_mac(macaddress):
 
 with app.app_context():
     db.create_all()
+    migrate_database()
     print("Database creato/verificato!", flush=True)
     print("DB_PATH =", DB_PATH, flush=True)
 
@@ -462,4 +429,4 @@ if __name__ == "__main__":
     t = threading.Thread(target=update_lan_status, daemon=True)
     t.start()
 
-    app.run(host="0.0.0.0", port=5000)
+    app.run(host="0.0.0.0", port=PORT)

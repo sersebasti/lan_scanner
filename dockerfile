@@ -1,7 +1,7 @@
 FROM python:3.9-slim
 
 RUN apt update && apt install -y --no-install-recommends \
-      procps git avahi-utils iputils-ping util-linux \
+    procps git avahi-utils iputils-ping util-linux libnss-mdns \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src

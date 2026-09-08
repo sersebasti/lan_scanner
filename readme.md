@@ -2,12 +2,12 @@
 
 ## 1 - Scopo
 
-Il progetto esegue una scansione della LAN, rileva gli IP attivi e associa alcuni dispositivi noti tramite MAC address.
+Il progetto verifica periodicamente i dispositivi configurati nel database tramite hostname mDNS e associa gli IP rilevati ai relativi MAC address.
 
 Attualmente può riconoscere:
 
-- ESP32 tramite endpoint `/stats`
-- Shelly tramite endpoint `/status`
+- ESP32 tramite endpoint `/status`
+- Shelly tramite endpoint `/shelly`
 - altri dispositivi configurati manualmente nel database
 
 ---
@@ -48,7 +48,8 @@ POST http://localhost:5001/devices
 {
   "macaddress": "MAC_ADDRESS",
   "device_type": "TIPO_DISPOSITIVO",
-  "description": "DESCRIZIONE_LIBERA"
+  "description": "DESCRIZIONE_LIBERA",
+  "mdns_hostname": "dispositivo.local"
 }
 ```
 
@@ -60,7 +61,8 @@ curl -X POST http://localhost:5001/devices \
 -d '{
   "macaddress": "80:f3:da:63:60:c4",
   "device_type": "esp32",
-  "description": "ESP32 misura tensione/corrente"
+  "description": "ESP32 misura tensione/corrente",
+  "mdns_hostname": "esp32-misura.local"
 }'
 ```
 
@@ -190,7 +192,8 @@ docker compose exec lan_scanner bash
 ## 8 - Note
 
 - `/lan_status` restituisce solo gli IP online.
-- `/lan_details` restituisce IP, MAC, tipo rilevato e descrizione salvata.
-- ESP32 viene riconosciuto se risponde a `http://IP/stats`.
-- Shelly viene riconosciuto se risponde a `http://IP/status`.
+- `/lan_details` restituisce IP, MAC, tipo rilevato, ultimo IP e data/ora dell'ultima rilevazione.
+- Ogni dispositivo da controllare deve avere `mdns_hostname` nel formato `nome.local`.
+- ESP32 viene riconosciuto se risponde a `http://IP/status`.
+- Shelly viene riconosciuto se risponde a `http://IP/shelly`.
 - Il MAC address è la chiave usata per associare il dispositivo al database.

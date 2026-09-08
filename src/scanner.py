@@ -1,18 +1,23 @@
+import socket
 import subprocess
 
-def sweep_lan(cidr="192.168.1.0/24", timeout=45):
-    cmd = ["nsenter", "-t", "1", "-m", "-n", "fping", "-a", "-g", cidr]
+
+def resolve_mdns_hostname(hostname):
+    """Resolve a hostname registered in the device table to an IPv4 address."""
+    if not hostname:
+        return None
+
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=timeout,
-        )
-        if proc.returncode not in (0, 1):
-            return []
-        return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    except Exception as e:
-        print("Errore sweep_lan:", e)
-        return []
+        return socket.gethostbyname(hostname.rstrip("."))
+    except socket.gaierror:
+        try:
+            result = subprocess.run(
+                ["avahi-resolve", "-4", "-n", hostname.rstrip(".")],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return result.stdout.strip().split()[-1]
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, IndexError):
+            return None
